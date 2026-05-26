@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
@@ -120,6 +121,23 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+class CreateOrderItemRequest(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_price: float
+
+class CreateOrderRequest(BaseModel):
+    customer: str
+    items: List[CreateOrderItemRequest]
+    status: Optional[str] = "Processing"
+    warehouse: Optional[str] = None
+    category: Optional[str] = None
+    # Frontend sends "REST" for restocking; the generic "ORD" default keeps
+    # the endpoint reusable if other client flows ever need to POST orders.
+    order_number_prefix: Optional[str] = "ORD"
+    lead_time_days: Optional[int] = 14
+
 # API endpoints
 @app.get("/")
 def root():
@@ -160,6 +178,41 @@ def get_order(order_id: str):
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     return order
+
+@app.post("/api/orders", response_model=Order, status_code=201)
+def create_order(payload: CreateOrderRequest):
+    """Create a new order. Used by the Restocking tab for REST- orders."""
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Order must contain at least one item")
+
+    # Strip tzinfo so the formatted output matches the naive ISO strings
+    # already used throughout the JSON data files.
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    prefix = payload.order_number_prefix or "ORD"
+    year = now.year
+
+    # Sequential numbering scoped to prefix+year. Single-process Uvicorn + GIL
+    # makes this safe for the demo; not safe under multi-worker deployments.
+    existing = [o for o in orders if o.get("order_number", "").startswith(f"{prefix}-{year}-")]
+    order_number = f"{prefix}-{year}-{len(existing) + 1:04d}"
+
+    total_value = round(sum(it.quantity * it.unit_price for it in payload.items), 2)
+    lead_time = payload.lead_time_days if payload.lead_time_days is not None else 14
+
+    new_order = {
+        "id": str(len(orders) + 1),
+        "order_number": order_number,
+        "customer": payload.customer,
+        "items": [it.model_dump() for it in payload.items],
+        "status": payload.status or "Processing",
+        "warehouse": payload.warehouse,
+        "category": payload.category,
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "expected_delivery": (now + timedelta(days=lead_time)).strftime("%Y-%m-%dT%H:%M:%S"),
+        "total_value": total_value,
+    }
+    orders.append(new_order)
+    return new_order
 
 @app.get("/api/demand", response_model=List[DemandForecast])
 def get_demand_forecasts():
